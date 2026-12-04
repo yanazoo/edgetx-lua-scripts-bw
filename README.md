@@ -30,51 +30,50 @@ Copy the `SCRIPTS` folder directly to your radio's **SD card root**.
 ELRS/CRSFテレメトリーを使った**ロスト機体の方向探知ツール**です。  
 An **RSSI-based lost-model finder** using ELRS/CRSF telemetry.
 
-プロポを持って歩き回り、**右パネルの逆ピラミッドが大きくなる方向**に進むとドローンに近づいています。  
-Walk around with your radio — move in the direction that **grows the inverted pyramid** on the right panel.
+プロポを持って歩き回り、**グラフが高くなる方向**に進むとドローンに近づいています。グラフが高いほどビープ音が速く・高くなります。  
+Walk around with your radio — the direction that **raises the graph** (and speeds up the beep) leads to the model.
 
 #### 対応機種 / Supported Radios
 
 | ラジオ | 画面 | 表示 |
 |---|---|---|
-| Radiomaster Boxer | 128×64 白黒 | テキスト表示（バー＋強度） |
-| RadioMaster TX15 MAX | 480×272 カラー | 2パネル表示（左: 数値、右: 逆ピラミッド） |
-| RadioMaster TX16S Mark II | 480×272 カラー | 2パネル表示（左: 数値、右: 逆ピラミッド） |
-| Jumper T14 | 480×272 カラー | 2パネル表示（左: 数値、右: 逆ピラミッド） |
+| Radiomaster Boxer | 128×64 白黒 | ステータス1行＋リアルタイムグラフ |
+| RadioMaster TX15 MAX | 480×272 カラー | ヘッダー＋大型リアルタイムグラフ |
+| RadioMaster TX16S Mark II | 480×272 カラー | ヘッダー＋大型リアルタイムグラフ |
+| Jumper T14 | 480×272 カラー | ヘッダー＋大型リアルタイムグラフ |
 
-#### TX15 MAX 画面レイアウト / TX15 MAX Screen Layout
+#### 画面レイアウト (480×272) / Screen Layout
 
 ```
-┌────────────────────┬───────────────────────┐
-│ ELRS Finder        │       TREND           │
-│                    │                       │
-│ Src:dBm Raw:-65.3  │   ███████████████     │ ← 5本=最大
-│                    │      ████████         │
-│ Strength: 72%      │        ████           │
-│ [==========  ]     │         ██            │
-│                    │          █            │
-│ Avg: -67.2 dBm     │                       │
-│ Peak: 80%          │  Peak: 80%            │
-│ Gap:  -8%          │  [============  ]     │
-│                    │  Now:  72%            │
-│ ENT: reset peak    │  [=========    ]      │
-│ Walk & watch       │                       │
-│ 5 bars = max       │                       │
-└────────────────────┴───────────────────────┘
+┌──────────────────────────────────────────────────┐
+│ ELRS Finder              Now: 72%                │
+│ Src:dBm  Raw:-65.3 dBm  Avg:-67.2 dBm  Peak:80%  │
+│100┌─────────────────────────────────────────────┐│
+│   │- - - - - - - - - - - - - - - - - - - - - - -││ ← Peak ライン
+│   │                              ▆█▇            ││
+│ 50│· · · · · · · · · · · · · ▃▅▇█████▆▄ · · · · ││
+│   │                  ▂▃▄▅▆▇█████████████▅▃▂▁   ││
+│  0└─────────────────────────────────────────────┘│
+│ ENT: reset                      time  -->  now   │
+└──────────────────────────────────────────────────┘
 ```
 
-#### ピラミッドの見方 / How to Read the Pyramid
+#### グラフの見方 / How to Read the Graph
 
-| バー数 | 意味 |
-|---|---|
-| **5本（最大）** | **近づいている** / そのまま進め！ |
-| 3本 | 安定・静止している |
-| 1〜2本 | 遠ざかっている |
-| **0本** | **大きく離れた** / 引き返せ！ |
+- **横軸 = 時間**（右端が最新、約20秒分。Boxerは約12秒分）
+- **縦軸 = 信号強度 0〜100%**（点線グリッド: 25 / 50 / 75%）
+- **破線 = これまでのピーク強度**
+- グラフが右肩上がり → 近づいている / 右肩下がり → 遠ざかっている
 
-ピラミッドは「**現在の強度 − ピーク強度**」の差（Gap）で動きます。  
-近づいて新しいピークを更新し続けているとき → 常に5本  
-ピークから離れるほど → バーが減少
+#### ビープ音 / Beep
+
+| グラフの高さ | 間隔 | 音程 |
+|---|---|---|
+| 100%（高い） | 約0.1秒（速い） | 1400Hz（高い） |
+| 50% | 約0.8秒 | 900Hz |
+| 0%（低い） | 約1.5秒（ゆっくり） | 400Hz（低い） |
+
+テレメトリーが無いときは鳴りません。
 
 #### 信号スケール / Signal Scale
 
@@ -91,7 +90,7 @@ Walk around with your radio — move in the direction that **grows the inverted 
 
 | 操作 | 動作 |
 |---|---|
-| `ENT` キー | ピーク・履歴をリセット |
+| `ENT` キー | グラフ・ピークをリセット |
 | 自動 | 起動時に最初の受信値から計測開始 |
 
 #### インストール / Installation
@@ -104,8 +103,10 @@ Walk around with your radio — move in the direction that **grows the inverted 
 
 - テレメトリーソース: `1RSS`（RSSI dBm）→ `RSNR`（SNR）→ `RQly`（LQ）の順にフォールバック
 - 信号スムージング: EMA α=0.50（高速追従）
-- ピークとの差分でピラミッドバー数を決定（Gap閾値: -3/-8/-18/-35/-55%）
-- ガイガーカウンター風ビープ音: 強度が高いほど速く鳴動
+- 強度スケール: -110 dBm = 0% 〜 -43 dBm = 100%
+- グラフ更新間隔: 100ms
+- 調整用パラメーターはスクリプト冒頭の `Tunable parameters` にまとめています
+  （`DBM_MIN` / `DBM_MAX` / `AVG_ALPHA` / `SAMPLE_TICKS` / `BEEP_SLOW` / `BEEP_FAST`）
 
 ---
 

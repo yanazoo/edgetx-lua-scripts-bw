@@ -1,20 +1,49 @@
 -- ELRS_Finder.lua  (EdgeTX – Boxer B/W + TX15 MAX / TX16S Mark II / Jumper T14)
--- Lost-model finder  ·  Geiger beep  +  signal strength pyramid
+-- Lost-model finder  ·  real-time signal graph  +  Geiger beep
 --
--- Pyramid (right panel): bars = Now vs Peak gap
---   5 bars = MAX  → at/near peak OR peak>=90% (keep going! / very close)
---   0 bars = none → far below peak (turn around!)
+-- Graph: X = time (newest on the right), Y = signal strength 0-100 %
+-- Beep : high graph → fast, high-pitched beeps / low graph → slow, low beeps
 --
--- Reset: ENT key only
+-- Reset: ENT key (clears graph and peak)
 
 -- ── Screen detection ──────────────────────────────────────────────────
 local W        = LCD_W or 128
 local H        = LCD_H or 64
 local IS_LARGE = (W >= 320)   -- TX15 MAX / TX16S Mark II / Jumper T14 = 480×272 ; Boxer = 128×64
 
--- ── Signal state ──────────────────────────────────────────────────────
-local lastBeep = 0
-local avg      = nil   -- dBm EMA; nil until first real reading
+-- ── Tunable parameters ────────────────────────────────────────────────
+local DBM_MIN      = -110   -- dBm shown as 0 %
+local DBM_MAX      = -43    -- dBm shown as 100 %
+local AVG_ALPHA    = 0.50   -- smoothing (1.0 = raw, smaller = smoother)
+local SAMPLE_TICKS = 10     -- graph sample interval (10ms units → 100 ms)
+local BEEP_SLOW    = 150    -- beep interval at 0 %   (10ms units → 1.5 s)
+local BEEP_FAST    = 10     -- beep interval at 100 % (10ms units → 0.1 s)
+
+-- ── Graph geometry ────────────────────────────────────────────────────
+local GX, GY, GW, GH, SW
+if IS_LARGE then
+  GX, GY = 40, 58
+  GW, GH = W - GX - 6, H - GY - 22
+  SW = 2                      -- px per sample
+else
+  GX, GY = 0, 10
+  GW, GH = W, H - GY
+  SW = 1
+end
+local N = math.floor((GW - 2) / SW)   -- samples that fit in the graph
+
+-- ── State ─────────────────────────────────────────────────────────────
+local avg        = nil
+local peak       = 0
+local hist       = {}
+local lastSample = 0
+local lastBeep   = 0
+
+local EVT_ENT = EVT_ENTER_BREAK or 0x0059
+
+local function clamp(x, a, b)
+  if x < a then return a elseif x > b then return b else return x end
+end
 
 local function readSignal()
   local rssi = getValue("1RSS")
@@ -26,30 +55,40 @@ local function readSignal()
   return nil, "NA"
 end
 
-local function clamp(x, a, b)
-  if x < a then return a elseif x > b then return b else return x end
+local function reset()
+  avg = nil; peak = 0; hist = {}
 end
 
--- ── Trend tracking ────────────────────────────────────────────────────
-local fast_ema  = nil   -- α=0.50: reacts in ~2 frames
-local slow_ema  = nil   -- α=0.08: reacts in ~12 frames
-local peak_str  = 0     -- all-time peak strength 0-100 %
+-- ── Graph drawing (drawFilledRectangle only: drawLine is unreliable on colour LCD)
+local function drawGraph()
+  lcd.drawRectangle(GX, GY, GW, GH)
+  local iw, ih = GW - 2, GH - 2
+  local bottom = GY + 1 + ih
 
--- ── Events ───────────────────────────────────────────────────────────
-local EVT_ENT    = EVT_ENTER_BREAK or 0x0059
+  -- dotted grid at 25 / 50 / 75 %
+  for p = 25, 75, 25 do
+    local y = bottom - math.floor(p * ih / 100)
+    for x = GX + 2, GX + iw, 6 do
+      lcd.drawFilledRectangle(x, y, 1, 1, 0)
+    end
+  end
 
--- ── Pyramid drawing (TX15 MAX) ────────────────────────────────────────
--- bars 0-5: drawn from bottom (widest) upward.  y_bottom = bottom edge.
--- Uses only drawFilledRectangle (no drawLine colour issues on colour LCD)
-local function drawPyramid(cx, y_bottom, bars)
-  local WIDTHS = { 10, 24, 42, 60, 78 }  -- index 1=bottom(narrow)…5=top(wide) = inverted pyramid
-  local RH  = 18   -- row height (px)
-  local GAP = 3    -- gap between rows (px)
-  for k = 1, bars do
-    local w = WIDTHS[k]
-    -- Each row stacks upward: k=1 at bottom, k=5 at top
-    local y = y_bottom - k * RH - (k - 1) * GAP
-    lcd.drawFilledRectangle(cx - math.floor(w / 2), y, w, RH, 0)
+  -- columns, newest on the right
+  local n = #hist
+  local x0 = GX + 1 + iw - n * SW
+  for i = 1, n do
+    local h = math.floor(hist[i] * ih / 100)
+    if h > 0 then
+      lcd.drawFilledRectangle(x0 + (i - 1) * SW, bottom - h, SW, h, 0)
+    end
+  end
+
+  -- dashed peak line
+  if peak > 0 then
+    local y = bottom - math.floor(peak * ih / 100)
+    for x = GX + 1, GX + iw - 3, 8 do
+      lcd.drawFilledRectangle(x, y, 4, 1, 0)
+    end
   end
 end
 
@@ -57,141 +96,59 @@ end
 local function run_func(event)
   local now = getTime()
 
-  -- Reset on ENT
-  if event == EVT_ENT then
-    avg = nil; fast_ema = nil; slow_ema = nil; peak_str = 0
-  end
-
+  if event == EVT_ENT then reset() end
 
   -- Signal acquisition
   local raw, kind = readSignal()
   local strength = 0
   if raw then
-    if avg      == nil then avg      = raw end
-    avg = 0.50 * avg + 0.50 * raw   -- α=0.50: ~1 frame response (agile)
-    -- Map dBm to %: range -110..-43 dBm → 0..100%
-    -- Use unclamped str_raw for peak tracking so signal above -43 dBm
-    -- doesn't lock peak at 100 and kill the gap indicator
-    local str_raw = (avg + 110) * (100 / 67)
-    local str     = clamp(str_raw, 0, 100)
-    if fast_ema == nil then fast_ema = str end
-    if slow_ema == nil then slow_ema = str end
-    fast_ema = 0.50 * fast_ema + 0.50 * str
-    slow_ema = 0.92 * slow_ema + 0.08 * str
-    strength = str
-    if str_raw > peak_str then peak_str = str_raw end  -- track unclamped!
+    if avg == nil then avg = raw end
+    avg = (1 - AVG_ALPHA) * avg + AVG_ALPHA * raw
+    strength = clamp((avg - DBM_MIN) * 100 / (DBM_MAX - DBM_MIN), 0, 100)
+    if strength > peak then peak = strength end
   end
 
-  -- Geiger-counter beep
-  local period = clamp(120 - strength, 10, 120)
-  if now - lastBeep >= period then
-    playTone(600 + strength * 6, 30, 0, 0)
+  -- Graph sampling
+  if now - lastSample >= SAMPLE_TICKS then
+    hist[#hist + 1] = strength
+    if #hist > N then table.remove(hist, 1) end
+    lastSample = now
+  end
+
+  -- Geiger beep: interval & pitch follow the graph height
+  local period = BEEP_SLOW - (BEEP_SLOW - BEEP_FAST) * strength / 100
+  if raw and now - lastBeep >= period then
+    playTone(400 + strength * 10, 30, 0, 0)
     lastBeep = now
   end
 
   lcd.clear()
 
   if IS_LARGE then
-    --------------------------------------------------------------------------
-    -- TX15 MAX / TX16S Mark II / Jumper T14  480×272
-    -- Left panel  (x   0-236): signal data
-    -- Right panel (x 240-480): pyramid + comparison bars
-    --------------------------------------------------------------------------
-
-    -- ── Left panel ──────────────────────────────────────────────────────
-    lcd.drawText(6, 8, "ELRS Finder", MIDSIZE)
-
+    -- Header
+    lcd.drawText(6, 6, "ELRS Finder", MIDSIZE)
+    lcd.drawText(220, 6, string.format("Now: %d%%", math.floor(strength)), MIDSIZE)
     lcd.drawText(6, 34, raw
-      and string.format("Src:%-3s  Raw:%.1f dBm", kind, raw)
-      or  "Src:NA  (waiting...)", 0)
+      and string.format("Src:%s  Raw:%.1f dBm  Avg:%.1f dBm  Peak:%d%%",
+            kind, raw, avg, math.floor(peak))
+      or  "Src:NA  (waiting for telemetry...)", 0)
 
-    -- Strength: label on own line, bar below (no right-side overlap with divider)
-    lcd.drawText(6, 54, string.format("Strength: %d%%", math.floor(strength)), 0)
-    lcd.drawRectangle(6, 76, 220, 14)       -- y=76: 6px below text bottom (~70), right edge x=226 ✓
-    lcd.drawFilledRectangle(7, 77, math.floor(strength * 218 / 100), 12, 0)
+    -- Y-axis labels
+    lcd.drawText(4, GY - 2, "100", 0)
+    lcd.drawText(12, GY + math.floor(GH / 2) - 8, "50", 0)
+    lcd.drawText(20, GY + GH - 16, "0", 0)
 
-    lcd.drawText(6, 98, avg
-      and string.format("Avg: %.1f dBm", avg)
-      or  "Avg: ---", 0)
+    drawGraph()
 
-    lcd.drawText(6, 118, string.format("Peak: %d%%", math.floor(math.min(peak_str, 100))), 0)
-    if raw and peak_str > 0 then
-      lcd.drawText(6, 134, string.format("Gap:  %+d%%",
-        math.floor(strength - peak_str)), 0)
-    end
-
-    lcd.drawText(6, 160, "ENT: reset peak", 0)
-    lcd.drawText(6, 180, "Walk & watch pyramid", 0)
-    lcd.drawText(6, 200, "5 bars = max signal", 0)
-
-    -- Panel divider
-    lcd.drawFilledRectangle(237, 0, 3, H, 0)
-
-    -- ── Right panel ─────────────────────────────────────────────────────
-    local CX = 360
-
-    -- Header: "TREND" centered in right panel (panel center = 360, MIDSIZE ~16px/char × 5 = ~80px)
-    lcd.drawText(CX - 40, 8, "TREND", MIDSIZE)
-
-    -- Pyramid: bars 0-5 based on (Now - Peak) gap
-    --   gap = 0        → at peak (approaching or just arrived) → 5 bars
-    --   gap negative   → below peak (moved away)              → fewer bars
-    --   peak >= 90%    → very close to drone                  → 5 bars (MAX)
-    -- y_bottom=160; full pyramid (5 bars) spans y=58 to y=159
-    local bars = 0
-    if raw then
-      -- gap uses unclamped peak_str so signal above -43 dBm doesn't lock peak at 100
-      local gap = strength - peak_str
-      if   gap >= -3  then bars = 5  -- at/near peak → approaching
-      elseif gap >= -8  then bars = 4
-      elseif gap >= -18 then bars = 3
-      elseif gap >= -35 then bars = 2
-      elseif gap >= -55 then bars = 1
-      else                   bars = 0  -- far below peak → turn around
-      end
-    end
-    drawPyramid(CX, 160, bars)
-
-    -- ── Comparison bars ─────────────────────────────────────────────────
-    -- Each section: label line → bar below (separate y, no overlap)
-    local BX = CX - 65   -- x=295  (right panel, >240)
-    local BW = 130        -- right edge x=425 (<480)
-    local BH = 14         -- bar height
-
-    -- Peak: label at y=170, bar at y=188 (gap avoids overlap even with large fonts)
-    local disp_peak = math.min(peak_str, 100)   -- display capped at 100%
-    lcd.drawText(BX, 170,
-      string.format("Peak: %d%%", math.floor(disp_peak)), 0)
-    lcd.drawRectangle(BX, 188, BW, BH)
-    lcd.drawFilledRectangle(BX+1, 189,
-      math.floor(disp_peak * (BW-2) / 100), BH-2, 0)
-
-    -- Now: label at y=208, bar at y=226
-    lcd.drawText(BX, 208,
-      string.format("Now:  %d%%", math.floor(strength)), 0)
-    lcd.drawRectangle(BX, 226, BW, BH)
-    lcd.drawFilledRectangle(BX+1, 227,
-      math.floor(strength * (BW-2) / 100), BH-2, 0)
-    -- Now bar bottom: y=226+14-1=239  (<272) ✓
-
+    lcd.drawText(6, H - 18, "ENT: reset", 0)
+    lcd.drawText(W - 150, H - 18, "time  -->  now", 0)
   else
-    --------------------------------------------------------------------------
-    -- Boxer  128×64  (original layout; last line = text pyramid indicator)
-    --------------------------------------------------------------------------
-    lcd.drawText(2,  2,  "ELRS Finder", MIDSIZE)
-    lcd.drawText(2,  18, string.format("Src:%s", kind), 0)
-    lcd.drawText(60, 18, raw  and string.format("Raw:%.1f", raw)  or "---", 0)
-    lcd.drawText(2,  30, "Strength:", 0)
-    lcd.drawRectangle(58, 30, 66, 10)
-    lcd.drawFilledRectangle(59, 31, math.floor(strength * 64 / 100), 8, 0)
-    lcd.drawText(2,  44, avg
-      and string.format("Avg:%.1f dBm", avg)
-      or  "Avg:--- dBm", 0)
-    -- Last line: text pyramid + peak %
-    local bars = math.min(5, math.floor(strength / 20))
-    local bar_str = "[" .. string.rep("|", bars) .. string.rep(".", 5-bars) .. "]"
-    lcd.drawText(2,  54, bar_str, 0)
-    lcd.drawText(56, 54, string.format("Pk:%d%%", math.floor(peak_str)), 0)
+    -- Boxer 128×64: one status line + graph
+    lcd.drawText(0, 0, raw
+      and string.format("%d%% %.1f", math.floor(strength), avg)
+      or  "NA waiting...", SMLSIZE)
+    lcd.drawText(90, 0, string.format("Pk%d%%", math.floor(peak)), SMLSIZE)
+    drawGraph()
   end
 
   return 0
