@@ -20,15 +20,17 @@ local BEEP_SLOW    = 150    -- beep interval at 0 %   (10ms units → 1.5 s)
 local BEEP_FAST    = 10     -- beep interval at 100 % (10ms units → 0.1 s)
 
 -- ── Graph geometry ────────────────────────────────────────────────────
-local GX, GY, GW, GH, SW
+local GX, GY, GW, GH, SW, LW
 if IS_LARGE then
   GX, GY = 40, 58
   GW, GH = W - GX - 6, H - GY - 22
   SW = 2                      -- px per sample
+  LW = 2                      -- line thickness
 else
   GX, GY = 0, 10
   GW, GH = W, H - GY
   SW = 1
+  LW = 1
 end
 local N = math.floor((GW - 2) / SW)   -- samples that fit in the graph
 
@@ -73,14 +75,23 @@ local function drawGraph()
     end
   end
 
-  -- columns, newest on the right
+  -- line graph, newest on the right: each step is a vertical segment
+  -- joining the previous point to this one, so the trace stays continuous
   local n = #hist
   local x0 = GX + 1 + iw - n * SW
+  local top = GY + 1
+  local prev
   for i = 1, n do
-    local h = math.floor(hist[i] * ih / 100)
-    if h > 0 then
-      lcd.drawFilledRectangle(x0 + (i - 1) * SW, bottom - h, SW, h, 0)
+    local y = bottom - math.floor(hist[i] * ih / 100)
+    local y1, y2 = y, y
+    if prev then
+      if prev < y1 then y1 = prev end
+      if prev > y2 then y2 = prev end
     end
+    y1 = clamp(y1 - LW + 1, top, bottom)
+    y2 = clamp(y2, top, bottom)
+    lcd.drawFilledRectangle(x0 + (i - 1) * SW, y1, SW, y2 - y1 + 1, 0)
+    prev = y
   end
 
   -- dashed peak line
