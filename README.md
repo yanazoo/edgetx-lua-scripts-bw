@@ -46,7 +46,7 @@ Walk around with your radio — the direction that **raises the graph** (and spe
 
 ```
 ┌──────────────────────────────────────────────────┐
-│ ELRS Finder              Now: 72%                │
+│ ELRS Finder        Now: 72%        LQ:100  25mW  │
 │ Src:dBm  Raw:-65.3 dBm  Avg:-67.2 dBm  Peak:80%  │
 │100┌─────────────────────────────────────────────┐│
 │   │- - - - - - - - - - - - - - -/\- - - - - - - ││ ← Peak ライン
@@ -60,7 +60,7 @@ Walk around with your radio — the direction that **raises the graph** (and spe
 
 #### グラフの見方 / How to Read the Graph
 
-- **横軸 = 時間**（右端が最新、約20秒分。Boxerは約12秒分）
+- **横軸 = 時間**（右端が最新、0.05秒ごとに記録。約21秒分。Boxerは約6秒分）
 - **縦軸 = 信号強度 0〜100%**（点線グリッド: 25 / 50 / 75%）
 - **破線 = これまでのピーク強度**
 - グラフが右肩上がり → 近づいている / 右肩下がり → 遠ざかっている
@@ -73,7 +73,7 @@ Walk around with your radio — the direction that **raises the graph** (and spe
 | 50% | 約0.8秒 | 900Hz |
 | 0%（低い） | 約1.5秒（ゆっくり） | 400Hz（低い） |
 
-テレメトリーが無いときは鳴りません。
+テレメトリーが無いとき・リンクが切れたとき（LQ=0）は鳴りません。
 
 #### 信号スケール / Signal Scale
 
@@ -93,18 +93,31 @@ Walk around with your radio — the direction that **raises the graph** (and spe
 | `ENT` キー | グラフ・ピークをリセット |
 | 自動 | 起動時に最初の受信値から計測開始 |
 
+#### 画面の警告 / Warnings
+
+| 表示 | 意味 | 対処 |
+|---|---|---|
+| `LINK LOST` | リンク切断（LQ=0）。古い値を表示しないよう計測を止めています | 最後に反応があった方向へ戻る |
+| `! TX power changed` (Boxerは `PWR!`) | 送信出力が変わった（ダイナミックパワー）。RSSIの基準がずれて近づいても強度が上がらなくなります | ELRS設定で出力を固定してから `ENT` |
+
 #### インストール / Installation
 
 1. `ELRS_Finder.lua` を SDカードの `/SCRIPTS/TOOLS/` にコピー
 2. プロポで: `SYS` 長押し → **Tools** タブ → **ELRS Finder** を実行
-3. 推奨設定: ELRSメニューで**送信出力を固定低出力**（10〜25mW）に設定
+3. 推奨設定（ELRS 3.x / 4.x 共通、`SYS → Tools → ExpressLRS`）:
+   - **TX Power**: 10〜25mW の**固定値**、**Dynamic: Off**（ダイナミックパワーだと近づくほど出力が下がり、強度が上がらなくなります）
+   - **Telem Ratio**: **1:2〜1:8**（テレメトリーが速く届くほどグラフとビープの反応が速くなります）
+   - 探索が終わったら元の設定に戻してください
 
 #### 技術仕様 / Technical Details
 
-- テレメトリーソース: `1RSS`（RSSI dBm）→ `RSNR`（SNR）→ `RQly`（LQ）の順にフォールバック
-- 信号スムージング: EMA α=0.50（高速追従）
+- テレメトリーソース: `1RSS` / `2RSS`（2アンテナ受信機は強い方）→ `RSNR`（SNR）→ `RQly`（LQ）の順にフォールバック
+- リンク切断判定: `RQly` = 0
+- 送信出力監視: `TPWR`
+- 信号スムージング: EMA α=0.70（高速追従）
+- ビープは `PLAY_NOW` で即時再生（音が溜まって遅れない）
 - 強度スケール: -110 dBm = 0% 〜 -43 dBm = 100%
-- グラフ更新間隔: 100ms
+- グラフ更新間隔: 50ms
 - 調整用パラメーターはスクリプト冒頭の `Tunable parameters` にまとめています
   （`DBM_MIN` / `DBM_MAX` / `AVG_ALPHA` / `SAMPLE_TICKS` / `BEEP_SLOW` / `BEEP_FAST`）
 

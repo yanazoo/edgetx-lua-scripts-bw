@@ -1,10 +1,12 @@
 -- ELRS_Finder.lua  (EdgeTX – Boxer B/W + TX15 MAX / TX16S Mark II / Jumper T14)
--- Lost-model finder  ·  real-time signal graph  +  Geiger beep
+-- Lost-model finder for ExpressLRS 3.x / 4.x  ·  real-time signal graph  +  Geiger beep
 --
 -- Graph: X = time (newest on the right), Y = signal strength 0-100 %
 -- Beep : high graph → fast, high-pitched beeps / low graph → slow, low beeps
 --
--- Reset: ENT key (clears graph and peak)
+-- Tips : set ELRS TX power to a FIXED low value (10-25 mW, Dynamic off)
+--        and Telem Ratio to 1:2-1:8 for the fastest updates.
+-- Reset: ENT key (clears graph, peak and power warning)
 
 -- ── Screen detection ──────────────────────────────────────────────────
 local W        = LCD_W or 128
@@ -14,8 +16,8 @@ local IS_LARGE = (W >= 320)   -- TX15 MAX / TX16S Mark II / Jumper T14 = 480×27
 -- ── Tunable parameters ────────────────────────────────────────────────
 local DBM_MIN      = -110   -- dBm shown as 0 %
 local DBM_MAX      = -43    -- dBm shown as 100 %
-local AVG_ALPHA    = 0.50   -- smoothing (1.0 = raw, smaller = smoother)
-local SAMPLE_TICKS = 10     -- graph sample interval (10ms units → 100 ms)
+local AVG_ALPHA    = 0.70   -- smoothing (1.0 = raw, smaller = smoother)
+local SAMPLE_TICKS = 5      -- graph sample interval (10ms units → 50 ms)
 local BEEP_SLOW    = 150    -- beep interval at 0 %   (10ms units → 1.5 s)
 local BEEP_FAST    = 10     -- beep interval at 100 % (10ms units → 0.1 s)
 
@@ -24,7 +26,7 @@ local GX, GY, GW, GH, SW, LW
 if IS_LARGE then
   GX, GY = 40, 58
   GW, GH = W - GX - 6, H - GY - 22
-  SW = 2                      -- px per sample
+  SW = 1                      -- px per sample
   LW = 2                      -- line thickness
 else
   GX, GY = 0, 10
@@ -40,25 +42,54 @@ local peak       = 0
 local hist       = {}
 local lastSample = 0
 local lastBeep   = 0
+local pwrRef     = nil     -- TX power seen after reset
+local pwrChanged = false   -- dynamic power detected
+local hasRQly    = false
 
-local EVT_ENT = EVT_ENTER_BREAK or 0x0059
+local EVT_ENT  = EVT_ENTER_BREAK or 0x0059
+local PLAY_NOW_FLAG = PLAY_NOW or 0
+local INV  = INVERS  or 0
+local SML  = SMLSIZE or 0
 
 local function clamp(x, a, b)
   if x < a then return a elseif x > b then return b else return x end
 end
 
+local function num(name)
+  local v = getValue(name)
+  if type(v) == "number" then return v end
+  return 0
+end
+
+-- Returns dBm-equivalent value (or nil when no link), source label, display text
 local function readSignal()
-  local rssi = getValue("1RSS")
-  if type(rssi) == "number" and rssi ~= 0 then return rssi, "dBm" end
-  local snr  = getValue("RSNR")
-  if type(snr)  == "number" and snr  ~= 0 then return (snr*2-120), "SNR" end
-  local rql  = getValue("RQly")
-  if type(rql)  == "number" and rql  ~= 0 then return (rql-120),   "LQ"  end
-  return nil, "NA"
+  -- EdgeTX keeps the last sensor values after the link drops: RQly = 0 means lost
+  if not hasRQly and getFieldInfo and getFieldInfo("RQly") then hasRQly = true end
+  local lq = num("RQly")
+  if hasRQly and lq == 0 then return nil, "LOST", "LINK LOST" end
+
+  -- Diversity receivers: use the stronger of both antennas
+  local r1, r2 = num("1RSS"), num("2RSS")
+  local rssi = 0
+  if r1 < 0 then rssi = r1 end
+  if r2 < 0 and (rssi == 0 or r2 > rssi) then rssi = r2 end
+  if rssi ~= 0 then
+    return rssi, "dBm", string.format("%.1f dBm", rssi)
+  end
+
+  local snr = num("RSNR")
+  if snr ~= 0 then
+    local p = clamp((snr + 10) * 100 / 23, 0, 100)
+    return DBM_MIN + p * (DBM_MAX - DBM_MIN) / 100, "SNR", string.format("%d dB", snr)
+  end
+  if lq ~= 0 then
+    return DBM_MIN + lq * (DBM_MAX - DBM_MIN) / 100, "LQ", string.format("%d %%", lq)
+  end
+  return nil, "NA", "waiting..."
 end
 
 local function reset()
-  avg = nil; peak = 0; hist = {}
+  avg = nil; peak = 0; hist = {}; pwrRef = nil; pwrChanged = false
 end
 
 -- ── Graph drawing (drawFilledRectangle only: drawLine is unreliable on colour LCD)
@@ -110,13 +141,22 @@ local function run_func(event)
   if event == EVT_ENT then reset() end
 
   -- Signal acquisition
-  local raw, kind = readSignal()
+  local raw, kind, rawText = readSignal()
   local strength = 0
   if raw then
     if avg == nil then avg = raw end
     avg = (1 - AVG_ALPHA) * avg + AVG_ALPHA * raw
     strength = clamp((avg - DBM_MIN) * 100 / (DBM_MAX - DBM_MIN), 0, 100)
     if strength > peak then peak = strength end
+  else
+    avg = nil
+  end
+
+  -- Dynamic power changes the RSSI scale: warn when TX power moves
+  local pwr = num("TPWR")
+  if raw and pwr > 0 then
+    if pwrRef == nil then pwrRef = pwr
+    elseif pwr ~= pwrRef then pwrChanged = true end
   end
 
   -- Graph sampling
@@ -129,20 +169,25 @@ local function run_func(event)
   -- Geiger beep: interval & pitch follow the graph height
   local period = BEEP_SLOW - (BEEP_SLOW - BEEP_FAST) * strength / 100
   if raw and now - lastBeep >= period then
-    playTone(400 + strength * 10, 30, 0, 0)
+    playTone(400 + strength * 10, 30, 0, PLAY_NOW_FLAG)
     lastBeep = now
   end
 
   lcd.clear()
 
+  local lqText  = hasRQly and string.format("LQ:%d", num("RQly")) or "LQ:--"
+  local pwrText = pwr > 0 and string.format("%dmW", pwr) or "--mW"
+
   if IS_LARGE then
     -- Header
     lcd.drawText(6, 6, "ELRS Finder", MIDSIZE)
-    lcd.drawText(220, 6, string.format("Now: %d%%", math.floor(strength)), MIDSIZE)
-    lcd.drawText(6, 34, raw
-      and string.format("Src:%s  Raw:%.1f dBm  Avg:%.1f dBm  Peak:%d%%",
-            kind, raw, avg, math.floor(peak))
-      or  "Src:NA  (waiting for telemetry...)", 0)
+    lcd.drawText(200, 6, raw and string.format("Now: %d%%", math.floor(strength))
+                         or kind == "LOST" and "LINK LOST" or "Now: --", MIDSIZE)
+    lcd.drawText(370, 12, lqText .. "  " .. pwrText, 0)
+    lcd.drawText(6, 34, string.format("Src:%s  Raw:%s  Avg:%s  Peak:%d%%",
+      kind, rawText,
+      (avg and kind == "dBm") and string.format("%.1f dBm", avg) or "---",
+      math.floor(peak)), 0)
 
     -- Y-axis labels
     lcd.drawText(4, GY - 2, "100", 0)
@@ -151,14 +196,23 @@ local function run_func(event)
 
     drawGraph()
 
-    lcd.drawText(6, H - 18, "ENT: reset", 0)
-    lcd.drawText(W - 150, H - 18, "time  -->  now", 0)
+    if pwrChanged then
+      lcd.drawText(6, H - 18, "! TX power changed - set FIXED power, then ENT", INV)
+    else
+      lcd.drawText(6, H - 18, "ENT: reset", 0)
+      lcd.drawText(W - 150, H - 18, "time  -->  now", 0)
+    end
   else
     -- Boxer 128×64: one status line + graph
-    lcd.drawText(0, 0, raw
-      and string.format("%d%% %.1f", math.floor(strength), avg)
-      or  "NA waiting...", SMLSIZE)
-    lcd.drawText(90, 0, string.format("Pk%d%%", math.floor(peak)), SMLSIZE)
+    if raw then
+      lcd.drawText(0, 0, string.format("%d%% %s", math.floor(strength),
+        kind == "dBm" and string.format("%.1f", avg) or rawText), SML)
+    else
+      lcd.drawText(0, 0, kind == "LOST" and "LINK LOST" or "NA waiting...", SML)
+    end
+    lcd.drawText(66, 0, lqText, SML)
+    lcd.drawText(98, 0, pwrChanged and "PWR!" or string.format("P%d%%", math.floor(peak)),
+      pwrChanged and (SML + INV) or SML)
     drawGraph()
   end
 
